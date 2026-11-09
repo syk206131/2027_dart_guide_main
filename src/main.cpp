@@ -38,7 +38,9 @@ TargetObservation detect_target(
   const cv::Scalar & hsv_lower, const cv::Scalar & hsv_upper,
   double dual_target_area_threshold, bool aim_at_outpost)
 {
-  auto lights = detector.detect(image);
+  // 快速粗检：小图上找候选，坐标已映射回原图尺度（scale 未用，仅接口需要）
+  double scale_unused = 1.0;
+  auto lights = detector.detect_fast(image, scale_unused);
   if (lights.empty()) return {};
 
   // When one camera sees both guide lights, lock the one matching the target
@@ -137,7 +139,8 @@ cv::Mat make_display(
   }
 
   std::ostringstream text;
-  text << name << " offset=" << std::fixed << std::setprecision(1) << yaw_offset;
+  text << name << " offset=" << std::fixed << std::setprecision(1) << yaw_offset
+       << " area=" << std::setprecision(0) << observation.area;
   cv::putText(
     display, text.str(), cv::Point(10, 25), cv::FONT_HERSHEY_SIMPLEX, 0.65,
     cv::Scalar(0, 255, 255), 2);
@@ -185,6 +188,8 @@ int main()
   tools::StereoFrameQueue stereo_queue(static_cast<std::size_t>(sync_queue_size), sync_max_delta);
 
   const auto display_enabled = optional_config<bool>(yaml, "display_enabled", true);
+  // headless：关闭检测+显示，主循环只消费帧对测采集帧率上限（用于排查带宽/驱动瓶颈）
+  const auto headless_mode = optional_config<bool>(yaml, "headless_mode", false);
   const auto display_size_values =
     optional_config<std::vector<int>>(yaml, "display_size", {640, 480});
   const cv::Size display_size(
@@ -255,7 +260,8 @@ int main()
   std::thread right_capture_thread(
     capture_loop, std::ref(right_camera), tools::StereoCameraSide::RIGHT, "right");
 
-  if (display_enabled) cv::namedWindow("Stereo Dart Guide", cv::WINDOW_AUTOSIZE);
+  if (display_enabled && !headless_mode)
+    cv::namedWindow("Stereo Dart Guide", cv::WINDOW_AUTOSIZE);
 
   // Processed-pair frame rate, updated once per second.
   //显示帧率
@@ -282,9 +288,11 @@ int main()
       fps_value = static_cast<double>(fps_frame_count) / fps_elapsed;
       fps_frame_count = 0;
       fps_last = fps_now;
-      std::printf("[fps] %.1f\n", fps_value);
+      std::printf("[fps] %.1f%s\n", fps_value, headless_mode ? " (headless)" : "");
     }
     //显示帧率
+
+    if (headless_mode) continue;  // 只测采集帧率，不做检测/显示
 
     io::VisionToGimbal send_data;  // 默认 control_state=0, energy_j=0
 
@@ -376,8 +384,8 @@ int main()
         }
 
         std::printf(
-          "L %.2f R %.2f | avg %.2f err %.2f | roll %.3f dart %u | D %.3f H %.3f E %.2f J | "
-          "aim %d/%d -> state %u%s\n",
+          "L %.2f R %.2f | avg %.2f err %.2f | roll %.3f dart %u | "
+          "D %.3f H %.3f E %.2f J | aim %d/%d -> state %u%s\n",
           left_yaw_offset, right_yaw_offset, yaw_offset, aim_error,
           0.0, 0,  // 临时：原 gimbal.roll_rad() / gimbal.dart_index()
           static_cast<double>(comp.distance_m), static_cast<double>(comp.height_m),
@@ -391,8 +399,9 @@ int main()
       aim_consecutive_count = 0;
       send_data.control_state = left_observation.valid ? 1 : 2;
       std::printf(
-        "single-side target: %s camera only | steer %s\n",
+        "single-side target: %s camera only | area %.1f | steer %s\n",
         left_observation.valid ? "left" : "right",
+        left_observation.valid ? left_observation.area : right_observation.area,
         left_observation.valid ? "LEFT" : "RIGHT");
     }
     else {
@@ -403,7 +412,7 @@ int main()
 
     // 临时注释：串口通信未联调（原：gimbal.send(send_data);）
 
-    if (display_enabled) {
+    if (display_enabled && !headless_mode) {
       const double left_yaw_offset = left_observation.valid
         ? left_observation.center.x - range_estimator.left_principal_x()
         : 0.0;
@@ -435,6 +444,6 @@ int main()
   if (left_capture_thread.joinable()) left_capture_thread.join();
   if (right_capture_thread.joinable()) right_capture_thread.join();
 
-  if (display_enabled) cv::destroyAllWindows();
+  if (display_enabled && !headless_mode) cv::destroyAllWindows();
   return 0;
 }

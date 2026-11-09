@@ -207,6 +207,8 @@ void HikRobot::capture_start()
 
   set_enum_value("TriggerMode", MV_TRIGGER_MODE_OFF);
   set_enum_value("BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_CONTINUOUS);
+  // BayerRG8：1 字节/像素，USB 带宽 ÷3（vs RGB8），demosaic 交给 CPU
+  set_enum_value("PixelFormat", PixelType_Gvsp_BayerRG8);
   set_enum_value("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
   set_enum_value("GainAuto", MV_GAIN_MODE_OFF);
   set_float_value("ExposureTime", exposure_us_);

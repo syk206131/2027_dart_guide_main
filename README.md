@@ -45,7 +45,7 @@ make -C build/ -j `nproc`
 |---|---|
 | `build/standard` | 双目主程序（识别 + 测距 + 解算 + 串口） |
 | `build/standard_single` | 单目测试程序（单相机 + 识别，调参用） |
-| `build/hsv_tuner` | HSV 阈值调节工具 |
+| `build/calib_capture` | 标定图采集工具（实时清晰度/曝光/角点检测，PASS 后保存） |
 | `build/calibration/calibration_tool` | 单目标定（内参 + 畸变） |
 | `build/calibration/stereo_capture` | 双目同步采图（空格保存图对） |
 | `build/calibration/stereo_calibration_tool` | 双目标定（R/T、baseline、相对倾角） |
@@ -86,11 +86,8 @@ make -C build/ -j `nproc`
 
 ### HSV 调参
 
-```bash
-./build/hsv_tuner
-```
-
-滑动条实时看掩码，调好后填回 `configs/test.yaml` 的 `green_lower` / `green_upper`。
+用 `standard_single` 观察识别效果，手动改 `configs/test.yaml` 的
+`green_lower` / `green_upper` 后重跑，迭代到掩码干净为止。
 
 ## 相机配置
 
@@ -187,7 +184,8 @@ aim_error = yaw_offset − aim_point_px(roll)
 - 死区内但未满帧数也发方向，电控可减速精调
 - 任何搜索、单路、双丢帧都会把连续计数清零
 
-圆靶半宽：17.25m 处 3px ≈ 2.2cm，26.45m 处 3px ≈ 3.3cm，死区占半靶宽约 5%。
+圆靶半宽（35mm 镜头、fx≈10100px）：17.25m 处 3px ≈ 0.5cm，26.45m 处 3px ≈ 0.8cm，
+死区远小于半靶宽，裕度很大。
 
 ---
 
@@ -203,7 +201,7 @@ range = a0 + a1·raw_z + a2·raw_z²
 - `range_correction_coeffs: [a0, a1, a2]` 升幂；`[0, 1, 0]` 为理想平行光轴直通
 - `baseline_m` 由双目标定给出；`disparity_sign` 符号不对时置 `-1`
 - 结果超出 `min_range_m ~ max_range_m` 判为无效，本帧不解算能量
-- 实测参考：17.25m 处视差约 16.6px，26.45m 处约 10.8px
+- 视差参考（35mm 镜头、fx≈10100px、baseline 0.12m）：17.25m 处约 70px，26.45m 处约 46px
 
 ---
 
@@ -330,12 +328,51 @@ E = a·m_total·(g/4)·S² / (cos²θ_eff·(S·tanθ_eff − Δh)) + b + c·roll
 分四步：单目内参 → 双目 R/T 与基线 → 光轴安装对准 → 弹道系数拟合。
 棋盘格：12×9 格、格宽 40mm → **内角点 11×8**（`--corners 11 8 --square-size 0.040`）。
 
-### 第 0 步：MVS 拍图设置
+### 第 0 步：拍图（`calib_capture`）
+
+**标定与运行的相机参数不同**：标定要静态高清图（长曝光 + 低增益），运行要抗拖影
+（短曝光 + 补增益）。拍标定图前先把 `configs/test.yaml` 改成标定档：
+
+```yaml
+exposure_ms: 5   # 标定用：画面偏暗就加到 8~10，过曝就减
+gain: 1          # 标定用：增益是模拟放大、成倍加噪，亮度全靠曝光补
+```
+
+然后用采集工具拍（先关 MVS，相机独占）：
+
+```bash
+./build/calib_capture
+```
+
+窗口左上角实时叠加三项指标，**全部变绿显示 PASS 时自动保存**，无需按键：
+
+| 指标 | 合格线 | 不达标怎么调 |
+|---|---|---|
+| `Lap`（Laplacian 方差） | ≥ 50（≥100 优秀） | 拧对焦环到最锐利，锁死 |
+| `Mean`（灰度均值） | 60 ~ 110 | 暗→加 `exposure_ms`；亮→减 |
+| `Corners` | 88/88 全检出 | 棋盘完整入镜、无遮挡 |
+
+图自动存到 `/home/syk/图片/calib_YYYYMMDD_HHMMSS.png`，**每张后冷却 3 秒**
+（屏幕显示 `next save in X.Xs`），利用冷却时间挪动棋盘换角度/位置。左下角
+`saved: N` 实时显示已存张数。按 `q` 退出即释放相机，无后台线程残留。
+
+**为什么不能只看「角点能检出」**：`findChessboardCorners` 只给整数像素位置，
+标定精度靠 `cornerSubPix` 亚像素精化。虚焦/欠曝的图角点照样能检出，但亚像素定位会漂
+0.5~2px，20 张废图叠加 RMS 直接 >1px，内参全错。**20 张好图 >> 40 张烂图。**
+
+**标定完成后把参数改回运行档**：
+
+```yaml
+exposure_ms: 2
+gain: 16
+```
+
+其他要求：
 
 - Width/Height = **1440×1080**，Binning/Decimation = 1
-- Pixel Format = Bayer RG 8；手动曝光（拍棋盘格约 5ms），增益尽量低
-- 保存 **BMP/PNG**，不要 JPG
-- 对焦环在标定距离调清晰后，**之后不要再拧动**
+- Pixel Format = Bayer RG 8
+- 棋盘格占画面 ≥ 1/3 宽度；对焦环在标定距离调清晰后**锁死，之后不要再拧动**
+- 标定图存到稳定目录（不要放 `/opt/MVS/bin/Temp/`，易被清理）
 
 ### 第 1 步：左右单目标定
 
@@ -349,7 +386,9 @@ E = a·m_total·(g/4)·S² / (cos²θ_eff·(S·tanθ_eff − Δh)) + b + c·roll
   --name right --corners 11 8 --square-size 0.040
 ```
 
-各拍 20~40 张，覆盖中心/四角/四边、0.8~2.5m 多距离、多倾角。
+各拍 20~40 张，覆盖中心/四角/四边、多距离、多倾角。
+**35mm 镜头**：棋盘占比 33%~70% 对应距离约 5~12m（占比说了算，不看绝对距离）；
+近距离（<4m）视野比棋盘还小，放不进去属正常。
 合格：`detected views ≥ 20`、`RMS < 0.5px`。把内参与畸变填回 `configs/test.yaml`。
 
 ### 第 2 步：双目同步采图
@@ -446,8 +485,10 @@ energy_coeffs: [0.0, 0.0, 0.0]
 
 ## Tips
 
-- MV-CS016-10UC + 8mm 镜头，17m 与 25m 处均能稳定识别引导灯
+- MV-CS016-10UC + 35mm 镜头（fx≈10100px）；引导灯为点光源，对焦锁在标定距离
+  （5~12m）后 17~26m 目标虽离焦成弥散斑，质心识别不受影响，但首次联调需实测确认
 - 标定后不要用 MVS 客户端改分辨率/Binning，否则内参失配
+- **标定参数（5ms/1dB）与运行参数（2ms/16dB）不同，标定完务必改回运行档**
 - 镖架整体 roll 偏转（两相机相对姿态不变）不影响测距，理想平行双目模型可直接用
 - 相机与出镖机构同装在一个 yaw 平台，相对位姿恒定，固定偏差由试射标定自动吸收
 - 装甲板约 130×120cm，误差裕度宽：能量拟合相对误差 ≤3% 即可满足纵向命中

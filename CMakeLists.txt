@@ -35,6 +35,10 @@ target_link_libraries(standard ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io light_d
 add_executable(standard_single src/src_main_single.cpp)
 target_link_libraries(standard_single ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io light_detect)
 
-add_executable(hsv_tuner tools/hsv_tuner.cpp)
-# hsv_tuner needs IO, tools, and their dependencies (fmt, spdlog)
-target_link_libraries(hsv_tuner ${OpenCV_LIBS} fmt::fmt spdlog::spdlog yaml-cpp tools io)
+# calib_capture: 轻量标定采集工具，直调海康 SDK，io 传递 MvCameraControl 依赖
+add_executable(calib_capture tools/calib_capture.cpp)
+target_link_libraries(calib_capture ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+# dual_view: 双视图测试（calib 标定视图 + detect 检测视图并排），支持单机/双机
+add_executable(dual_view tools/dual_view.cpp)
+target_link_libraries(dual_view ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io light_detect)

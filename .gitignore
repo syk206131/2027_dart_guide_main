@@ -3,3 +3,7 @@
 /build
 /logs
 kernel.errors.txt
+
+# 标定图与调试记录不入库
+/图片/
+docs/commissioning/0.11.md

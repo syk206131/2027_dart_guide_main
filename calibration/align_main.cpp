@@ -17,8 +17,7 @@
 //     空格   打印当前滚动统计（调整到位后留档）
 //     r      清零重新统计（每次动过支架后按一次）
 //     q/ESC  退出
-//
-// 说明：OpenCV putText 不支持中文，屏幕 HUD 用英文；控制台提示与注释为中文。
+
 
 #include <atomic>
 #include <chrono>

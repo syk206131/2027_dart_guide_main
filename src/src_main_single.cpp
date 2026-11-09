@@ -162,7 +162,7 @@ int main()
   }
   const double principal_x = camera_matrix[2];
 
-  io::Camera camera(config_path, "right_camera");
+  io::Camera camera(config_path, "right_camera");  // 右相机
   LightDetect detector(config_path);
   tools::Exiter exiter;
 
