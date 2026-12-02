@@ -6,11 +6,13 @@
 #include <opencv2/opencv.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -166,6 +168,8 @@ T optional_config(const YAML::Node & yaml, const std::string & key, const T & fa
 
 int main()
 {
+  tools::Exiter exiter;
+
   const std::string config_path = "configs/test.yaml";
   const auto yaml = tools::load(config_path);
 
@@ -212,7 +216,16 @@ int main()
 
   io::Camera camera(config_path);  // 不指定角色/序列号：枚举到第一台相机即用
   LightDetect detector(config_path);
-  tools::Exiter exiter;
+
+  std::atomic<bool> exit_monitor_quit{false};
+
+  // Ctrl+C 只会置退出标志；停掉相机才能唤醒 camera.read() 的阻塞等待，
+  // 避免相机断流时进程卡死。
+  std::thread exit_monitor{[&] {
+    while (!exit_monitor_quit.load() && !exiter.exit())
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (exiter.exit()) camera.stop();
+  }};
 
   // [SERIAL-DISPLAY] 从驱动读取实际选中设备的序列号（SDK 上报，与 yaml 配置无关）。
   // 序列号由守护线程在 capture_start 中记录，构造完成时可能尚未就绪（USB 枚举/复位耗时），
@@ -262,6 +275,8 @@ int main()
     }
   }
 
+  exit_monitor_quit.store(true);
+  if (exit_monitor.joinable()) exit_monitor.join();
   camera.stop();
   if (display_enabled) cv::destroyAllWindows();
   return 0;

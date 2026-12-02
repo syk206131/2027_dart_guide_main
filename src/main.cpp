@@ -148,6 +148,8 @@ T optional_config(const YAML::Node & yaml, const std::string & key, const T & fa
 
 int main()
 {
+  tools::Exiter exiter;
+
   const std::string config_path = "configs/test.yaml";
   const auto yaml = tools::load(config_path);
 
@@ -221,9 +223,22 @@ int main()
   StereoRangeEstimator range_estimator(config_path);
   DartCalculator dart_calculator(config_path);
   io::Gimbal gimbal(config_path);
-  tools::Exiter exiter;
 
   std::atomic<bool> capture_quit{false};
+  std::atomic<bool> exit_monitor_quit{false};
+
+  // Ctrl+C 只会置退出标志；主动停掉相机和队列才能唤醒 read()/pop() 的阻塞等待，
+  // 即使相机断流或左右帧凑不成对，也能立即退出。
+  std::thread exit_monitor{[&] {
+    while (!exit_monitor_quit.load() && !exiter.exit())
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (exiter.exit()) {
+      capture_quit.store(true);
+      stereo_queue.stop();
+      left_camera.stop();
+      right_camera.stop();
+    }
+  }};
 
   // These are the two application-level acquisition threads. Each camera
   // driver also owns its SDK capture thread; these threads perform the
@@ -449,11 +464,13 @@ int main()
   }
 
   capture_quit.store(true);
+  exit_monitor_quit.store(true);
   left_camera.stop();
   right_camera.stop();
   stereo_queue.stop();
   if (left_capture_thread.joinable()) left_capture_thread.join();
   if (right_capture_thread.joinable()) right_capture_thread.join();
+  if (exit_monitor.joinable()) exit_monitor.join();
 
   if (display_enabled) cv::destroyAllWindows();
   return 0;
