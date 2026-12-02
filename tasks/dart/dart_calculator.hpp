@@ -34,7 +34,19 @@ public:
     const StereoRangeEstimator::Result & range, const cv::Point2d & left_center,
     const cv::Point2d & right_center, float roll_rad, uint8_t dart_index = 0) const;
 
+  /// 基地随机目标（target=2）专用：不使用双目测距，距离/高度取固定值，
+  /// 不做 roll→yaw 补偿（yaw_offset_px 恒为 0），能量公式照常求值。
+  /// @param distance_m  固定水平距离（m）
+  /// @param height_m    固定目标相对高度（m）
+  /// @param roll_rad    电控 roll 偏角（仅参与能量公式中的 roll 修正项）
+  /// @param dart_index  当前镖体序号（决定镖体质量）
+  Output compute_static(
+    double distance_m, double height_m, float roll_rad, uint8_t dart_index = 0) const;
+
 private:
+  /// 能量公式求值（compute / compute_static 共用）
+  double energy_for(double distance_m, double height_m, float roll_rad, uint8_t dart_index) const;
+
   // ── 距离修正 ──
   // [a0, a1, a2]: range = a0 + a1*raw + a2*raw^2
   std::vector<double> range_coeffs_;

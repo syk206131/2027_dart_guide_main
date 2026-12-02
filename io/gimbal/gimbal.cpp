@@ -24,7 +24,6 @@ Gimbal::Gimbal(const std::string & config_path)
     exit(1);
   }
 
-
   thread_ = std::thread(&Gimbal::read_thread, this);
   tools::logger()->info("[Gimbal] Serial port opened, read thread started.");
 }

@@ -113,7 +113,29 @@ DartCalculator::Output DartCalculator::compute(
   const double aim_point = yc[0] + yc[1] * roll + yc[2] * roll * roll;
   out.yaw_offset_px = static_cast<float>(aim_point);
 
-  // 4. 能量计算：E = a·m_total·(g/4)·S²/(cos²θ_eff·(S·tanθ_eff − Δh)) + b + c·roll²
+  // 4. 能量计算（见 energy_for）
+  out.energy_j =
+    static_cast<float>(energy_for(D, H, roll_rad, dart_index));
+
+  return out;
+}
+
+DartCalculator::Output DartCalculator::compute_static(
+  double distance_m, double height_m, float roll_rad, uint8_t dart_index) const
+{
+  Output out;
+  out.distance_m = static_cast<float>(distance_m);
+  out.height_m = static_cast<float>(height_m);
+  out.valid = true;
+  out.yaw_offset_px = 0.0f;  // 随机目标不做 roll→yaw 补偿
+  out.energy_j = static_cast<float>(energy_for(distance_m, height_m, roll_rad, dart_index));
+  return out;
+}
+
+double DartCalculator::energy_for(
+  double distance_m, double height_m, float roll_rad, uint8_t dart_index) const
+{
+  // E = a·m_total·(g/4)·S²/(cos²θ_eff·(S·tanθ_eff − Δh)) + b + c·roll²
   // 弹道需求 v₀² = g·S²/(2cos²θ_eff·(S·tanθ_eff − Δh))，总动能 E_kin = ½·m_total·v₀²。
   // θ_eff = arcsin(sinθ·cos roll)：roll 对弹道几何的修正（φ² 量级，免费带上）。
   // 动能分配：滑轨上滑台与镖一起加速，分离瞬间同速，镖带走 m镖/m_total 份额。
@@ -122,8 +144,9 @@ DartCalculator::Output DartCalculator::compute(
   const double m_dart =
     (dart_index < dart_masses_.size()) ? dart_masses_[dart_index] : dart_masses_[0];
   const double m_total = m_dart + sled_mass_kg_;
-  const double S = D;
-  const double dh = H;
+  const double S = distance_m;
+  const double dh = height_m;
+  const double roll = static_cast<double>(roll_rad);
   const double roll_abs = std::fabs(roll);
   const double sin_eff = std::sin(theta_rad_) * std::cos(roll_abs);
   const double theta_eff = std::asin(std::clamp(sin_eff, -1.0, 1.0));
@@ -133,7 +156,5 @@ DartCalculator::Output DartCalculator::compute(
   double energy = energy_b_ + energy_roll_quad_ * roll_abs * roll_abs;
   if (std::abs(denom) > 1e-6)
     energy += energy_a_ * m_total * (g_ * 0.25) * S * S / denom;
-  out.energy_j = static_cast<float>(std::max(0.0, energy));
-
-  return out;
+  return std::max(0.0, energy);
 }

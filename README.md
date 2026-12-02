@@ -140,7 +140,7 @@ USB 2.0 跑不满；`lsusb -t` 确认两台都在 5000M 总线上。
 | 位置 | 视野偏左 | 视野偏右 |
 | 典型距离 | 17.25 m | 26.45 m |
 | 同屏双灯时锁定 | 面积**大**者（更近） | 面积**小**者（更远） |
-| 搜索转向 `control_state` | 1（向左） | 2（向右） |
+| 搜索转向 `control_state` | 2（目标偏左） | 1（目标偏右） |
 | 距离校验基准 | `outpost_range_m` | `base_range_m` |
 
 - 只有面积 ≥ `dual_target_area_threshold` 的灯才参与「同屏双灯」判断，避免噪点被当第二个目标
@@ -180,7 +180,7 @@ aim_error = yaw_offset − aim_point_px(roll)
 - `aim_point_px` = roll 引起的系统偏差补偿量（像素），由拟合系数给出
 - `|aim_error| < aim_deadband_px`（默认 3px）连续 `aim_consecutive_frames`（默认 25 帧）
   → `control_state = 0`（瞄准完成）
-- 未满足时按符号给方向：`aim_error > 0` 发 2（向右），否则发 1（向左）
+- 未满足时按符号给方向：`aim_error > 0` 发 1（目标偏右），否则发 2（目标偏左）
 - 死区内但未满帧数也发方向，电控可减速精调
 - 任何搜索、单路、双丢帧都会把连续计数清零
 
@@ -218,8 +218,8 @@ VC | control_state(uint8) | energy_j(float32) | crc16(uint16)
 | 字段 | 语义 |
 |---|---|
 | `control_state = 0` | 瞄准完成（可发射） |
-| `control_state = 1` | 向左调整 |
-| `control_state = 2` | 向右调整 |
+| `control_state = 1` | 目标偏右，向右调整 |
+| `control_state = 2` | 目标偏左，向左调整 |
 | `energy_j` | 本次发射所需**总动能**（滑台 + 镖体），单位 J |
 
 视觉每帧都发；搜索/丢目标帧 `energy_j` 保持 0，只有两路正常锁定并完成解算才填真实值。

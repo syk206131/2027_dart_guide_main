@@ -5,13 +5,12 @@
 #include <vector>
 #include <string>
 
-// 传统视觉识别绿色圆形引导灯：HSV 阈值分割 + 形态学去噪 + 轮廓圆度筛选。
 class LightDetect {
 public:
     struct Light {
         int id = -1;
         double score = 0.;
-        double area = 0.;  // 轮廓面积 (px^2)，双目标决策用
+        double area = 0.;  // 轮廓面积（像素）
         cv::Rect2d box;
         cv::Point2d center_point;
     };
@@ -23,8 +22,6 @@ public:
     std::vector<Light> detect(cv::Mat &src);
 
     // 快速粗检：内部先缩到 coarse_width×coarse_height 做 HSV，再映射回原图坐标。
-    // 仅用于实时主循环提速，精度与 detect() 一致（精修仍在原图 ROI 上做）。
-    // scale 由内部计算并返回，调用者用于坐标换算。
     std::vector<Light> detect_fast(cv::Mat &src, double &scale);
 
 private:

@@ -84,8 +84,9 @@ uint16_t get_crc16(const uint8_t * data, uint32_t len)
 
 bool check_crc16(const uint8_t * data, uint32_t len)
 {
-  uint16_t crc16 = (data[len - 2] << 8) | data[len - 1];
-  // uint16_t crc16 = (data[len - 1] << 8) | data[len - 2];
+  // 小端序：CRC 低字节在前（与结构体直接内存收发保持一致）
+  uint16_t crc16 = static_cast<uint16_t>((data[len - 1] << 8) | data[len - 2]);
+  // uint16_t crc16 = (data[len - 2] << 8) | data[len - 1]; 大端序：高字节在前，低字节在后
   return get_crc16(data, len - 2) == crc16;
 }
 

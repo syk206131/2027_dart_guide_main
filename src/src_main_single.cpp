@@ -19,26 +19,48 @@ struct TargetObservation
 {
   bool valid = false;
   double score = 0.0;
+  double area = 0.0;
   cv::Rect2d box;
   cv::Point2d center;
 };
 
+// 与 standard (main.cpp) 同一套检测算法：detect_fast 粗检 + 双灯面积选择 + ROI 精修。
+// aim_at_outpost 固定 false（单机无云台目标下发，默认锁第二大的基地侧）。
 TargetObservation detect_target(
   LightDetect & detector, cv::Mat & image,
-  const cv::Scalar & hsv_lower, const cv::Scalar & hsv_upper)
+  const cv::Scalar & hsv_lower, const cv::Scalar & hsv_upper,
+  double dual_target_area_threshold, double min_circularity)
 {
-  auto lights = detector.detect(image);
+  double scale_unused = 1.0;
+  auto lights = detector.detect_fast(image, scale_unused);
   if (lights.empty()) return {};
 
-  const auto best_it = std::max_element(
-    lights.begin(), lights.end(),
-    [](const auto & left, const auto & right) { return left.score < right.score; });
+  // 候选灯必须同时满足面积与圆度门限；只有一盏达标时它就是目标，
+  // 不必强求同屏两盏。
+  std::vector<const LightDetect::Light *> candidates;
+  for (const auto & light : lights) {
+    if (light.area >= dual_target_area_threshold && light.score >= min_circularity)
+      candidates.push_back(&light);
+  }
+  if (candidates.empty()) return {};
+
+  const LightDetect::Light * best = nullptr;
+  if (candidates.size() >= 2) {
+    // 同屏多灯：前哨站灯斑最大，基地取第二大（与 standard 基地分支一致）
+    std::sort(
+      candidates.begin(), candidates.end(),
+      [](const auto * a, const auto * b) { return a->area > b->area; });
+    best = candidates[1];
+  } else {
+    best = candidates[0];
+  }
 
   TargetObservation result;
   result.valid = true;
-  result.score = best_it->score;
-  result.box = best_it->box;
-  result.center = best_it->center_point;
+  result.score = best->score;
+  result.box = best->box;
+  result.center = best->center_point;
+  result.area = best->box.area();  // 面积用外接框，不用轮廓面积
 
   const cv::Rect image_bounds(0, 0, image.cols, image.rows);
   const cv::Rect2d clipped_box =
@@ -79,11 +101,10 @@ TargetObservation detect_target(
   return result;
 }
 
-// The transmission view shows only the target box, the horizontal pixel
-// offset, and the detection confidence.
+// The transmission view shows the target box, detection info, and fps.
 cv::Mat make_display(
   const cv::Mat & image, const TargetObservation & observation, double yaw_offset,
-  const cv::Size & display_size, const std::string & serial_number)
+  double fps, const cv::Size & display_size, const std::string & serial_number)
 {
   cv::Mat display;
   cv::resize(image, display, display_size);
@@ -95,14 +116,36 @@ cv::Mat make_display(
       observation.box.x * scale_x, observation.box.y * scale_y,
       observation.box.width * scale_x, observation.box.height * scale_y);
     cv::rectangle(display, scaled_box, cv::Scalar(0, 0, 255), 2);
+    const cv::Point2d center(
+      observation.center.x * scale_x, observation.center.y * scale_y);
+    cv::drawMarker(display, center, cv::Scalar(0, 255, 0), cv::MARKER_CROSS, 16, 2);
   }
 
-  std::ostringstream text;
-  text << "offset=" << std::fixed << std::setprecision(1) << yaw_offset
-       << "px conf=" << std::setprecision(2) << observation.score;
+  // 第一行：帧率 + 偏移 + 置信度
+  std::ostringstream line1;
+  line1 << "fps=" << std::fixed << std::setprecision(1) << fps
+        << " offset=" << yaw_offset << "px conf=" << std::setprecision(2)
+        << observation.score;
   cv::putText(
-    display, text.str(), cv::Point(10, 25), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+    display, line1.str(), cv::Point(10, 25), cv::FONT_HERSHEY_SIMPLEX, 0.65,
     cv::Scalar(0, 255, 255), 2);
+
+  // 第二行：识别信息（质心坐标 / 框尺寸 / 面积）
+  std::ostringstream line2;
+  if (observation.valid) {
+    line2 << "center=(" << static_cast<int>(observation.center.x) << ","
+          << static_cast<int>(observation.center.y) << ") box="
+          << static_cast<int>(observation.box.width) << "x"
+          << static_cast<int>(observation.box.height)
+          << " area=" << static_cast<int>(observation.area);
+    cv::putText(
+      display, line2.str(), cv::Point(10, 50), cv::FONT_HERSHEY_SIMPLEX, 0.6,
+      cv::Scalar(0, 255, 0), 2);
+  } else {
+    cv::putText(
+      display, "no target", cv::Point(10, 50), cv::FONT_HERSHEY_SIMPLEX, 0.6,
+      cv::Scalar(0, 0, 255), 2);
+  }
 
   // [SERIAL-DISPLAY] 画面右下角显示相机序列号，方便确认当前使用的是哪台相机
   cv::putText(
@@ -162,7 +205,12 @@ int main()
   }
   const double principal_x = camera_matrix[2];
 
-  io::Camera camera(config_path, "right_camera");  // 右相机
+  // 与 standard 相同的候选门限（面积 + 圆度同时达标，同屏多灯锁第二大）
+  const auto dual_target_area_threshold =
+    optional_config<double>(yaml, "dual_target_area_threshold", 30.0);
+  const auto min_circularity = optional_config<double>(yaml, "min_circularity", 0.6);
+
+  io::Camera camera(config_path);  // 不指定角色/序列号：枚举到第一台相机即用
   LightDetect detector(config_path);
   tools::Exiter exiter;
 
@@ -173,6 +221,11 @@ int main()
 
   if (display_enabled) cv::namedWindow("Single Dart Guide", cv::WINDOW_AUTOSIZE);
 
+  // FPS 统计：每秒汇总一次
+  std::size_t fps_count = 0;
+  double fps = 0.0;
+  auto fps_start = std::chrono::steady_clock::now();
+
   while (!exiter.exit()) {
     cv::Mat image;
     std::chrono::steady_clock::time_point captured_timestamp;
@@ -182,17 +235,28 @@ int main()
     }
     if (image.empty()) continue;
 
-    auto observation = detect_target(detector, image, hsv_lower, hsv_upper);
+    auto observation =
+      detect_target(
+        detector, image, hsv_lower, hsv_upper, dual_target_area_threshold, min_circularity);
 
     const double yaw_offset = observation.valid ? observation.center.x - principal_x : 0.0;
 
-    std::printf(
-      "offset %.2f px | score %.3f%s\n",
-      yaw_offset, observation.score, observation.valid ? "" : " (no target)");
+    ++fps_count;
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - fps_start).count();
+    if (elapsed >= 1.0) {
+      fps = fps_count / elapsed;
+      fps_count = 0;
+      fps_start = now;
+      std::printf(
+        "[fps] %.1f | offset %.2f px | score %.3f%s\n",
+        fps, yaw_offset, observation.score, observation.valid ? "" : " (no target)");
+    }
 
     if (display_enabled) {
       if (serial_number.empty()) serial_number = camera.serial();  // [SERIAL-DISPLAY]
-      const auto display = make_display(image, observation, yaw_offset, display_size, serial_number);
+      const auto display =
+        make_display(image, observation, yaw_offset, fps, display_size, serial_number);
       cv::imshow("Single Dart Guide", display);
       if (cv::waitKey(1) == 'q') break;
     }

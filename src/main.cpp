@@ -6,9 +6,7 @@
 #include "tools/exiter.hpp"
 #include "tools/stereo_frame_queue.hpp"
 #include "tools/yaml.hpp"
-
 #include <opencv2/opencv.hpp>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,35 +34,28 @@ struct TargetObservation
 TargetObservation detect_target(
   LightDetect & detector, cv::Mat & image,
   const cv::Scalar & hsv_lower, const cv::Scalar & hsv_upper,
-  double dual_target_area_threshold, bool aim_at_outpost)
+  double dual_target_area_threshold, double min_circularity, bool aim_at_outpost)
 {
   // 快速粗检：小图上找候选，坐标已映射回原图尺度（scale 未用，仅接口需要）
   double scale_unused = 1.0;
   auto lights = detector.detect_fast(image, scale_unused);
   if (lights.empty()) return {};
 
-  // When one camera sees both guide lights, lock the one matching the target
-  // selected by the gimbal: the base is farther away (26.4m vs 17.2m), so its
-  // light appears SMALLER, while the outpost light appears LARGER. Only lights
-  // above dual_target_area_threshold count as a real second target, so noise
-  // blobs cannot trigger the switch.
-  const LightDetect::Light * best = nullptr;
-  std::vector<const LightDetect::Light *> strong_lights;
+  std::vector<const LightDetect::Light *> candidates;
   for (const auto & light : lights) {
-    if (light.area >= dual_target_area_threshold) strong_lights.push_back(&light);
+    if (light.area >= dual_target_area_threshold && light.score >= min_circularity)
+      candidates.push_back(&light);
   }
-  if (strong_lights.size() >= 2) {
-    best = aim_at_outpost
-      ? *std::max_element(
-          strong_lights.begin(), strong_lights.end(),
-          [](const auto * a, const auto * b) { return a->area < b->area; })
-      : *std::min_element(
-          strong_lights.begin(), strong_lights.end(),
-          [](const auto * a, const auto * b) { return a->area < b->area; });
+  if (candidates.empty()) return {};
+
+  const LightDetect::Light * best = nullptr;
+  if (candidates.size() >= 2) {
+    std::sort(
+      candidates.begin(), candidates.end(),
+      [](const auto * a, const auto * b) { return a->area > b->area; });
+    best = candidates[aim_at_outpost ? 0 : 1];
   } else {
-    best = &*std::max_element(
-      lights.begin(), lights.end(),
-      [](const auto & left, const auto & right) { return left.score < right.score; });
+    best = candidates[0];
   }
 
   TargetObservation result;
@@ -188,8 +179,6 @@ int main()
   tools::StereoFrameQueue stereo_queue(static_cast<std::size_t>(sync_queue_size), sync_max_delta);
 
   const auto display_enabled = optional_config<bool>(yaml, "display_enabled", true);
-  // headless：关闭检测+显示，主循环只消费帧对测采集帧率上限（用于排查带宽/驱动瓶颈）
-  const auto headless_mode = optional_config<bool>(yaml, "headless_mode", false);
   const auto display_size_values =
     optional_config<std::vector<int>>(yaml, "display_size", {640, 480});
   const cv::Size display_size(
@@ -204,10 +193,16 @@ int main()
   // ~26.45m on the right; the dart aims at the target selected by the gimbal).
   const auto dual_target_area_threshold =
     optional_config<double>(yaml, "dual_target_area_threshold", 30.0);
+  // 候选灯圆度门限（与 LightDetect 内一致），面积与圆度同时达标才算候选
+  const auto min_circularity = optional_config<double>(yaml, "min_circularity", 0.6);
   const auto stereo_area_diff_threshold =
     optional_config<double>(yaml, "stereo_area_diff_threshold", 100.0);
   const auto outpost_range_m = optional_config<double>(yaml, "outpost_range_m", 17.25);
   const auto base_range_m = optional_config<double>(yaml, "base_range_m", 26.45);
+
+  // 基地随机目标（target=2）：固定几何，双目不可用。
+  // 靶心相对高度 = 1150mm(靶面高) − 205mm − 670mm = 275mm。
+  constexpr double kRandomBaseHeightM = (1150.0 - 205.0 - 670.0) / 1000.0;
 
   // 瞄准判定（视觉侧）：|yaw偏移+roll补偿| 连续 aim_consecutive_frames 帧小于
   // aim_deadband_px 时判定瞄准完成（control_state=0）
@@ -225,8 +220,7 @@ int main()
   LightDetect right_detector(config_path);
   StereoRangeEstimator range_estimator(config_path);
   DartCalculator dart_calculator(config_path);
-  // 临时注释：串口通信未联调，暂不连接电控（恢复时取消本行及下方各处"临时"注释）
-  // io::Gimbal gimbal(config_path);
+  io::Gimbal gimbal(config_path);
   tools::Exiter exiter;
 
   std::atomic<bool> capture_quit{false};
@@ -260,7 +254,7 @@ int main()
   std::thread right_capture_thread(
     capture_loop, std::ref(right_camera), tools::StereoCameraSide::RIGHT, "right");
 
-  if (display_enabled && !headless_mode)
+  if (display_enabled)
     cv::namedWindow("Stereo Dart Guide", cv::WINDOW_AUTOSIZE);
 
   // Processed-pair frame rate, updated once per second.
@@ -268,10 +262,7 @@ int main()
   std::size_t fps_frame_count = 0;
   double fps_value = 0.0;
   auto fps_last = std::chrono::steady_clock::now();
-  //显示帧率
 
-  // The main thread is the stereo processing thread: pair frames, detect the
-  // guide light in both views, calculate steering data, and triangulate range.
   // 瞄准状态机：连续 aim_consecutive_frames 帧 |补偿后 yaw 偏移| < aim_deadband_px
   // 时判定瞄准完成。任何搜索/丢目标/空闲帧都会清零计数。
   int aim_consecutive_count = 0;
@@ -288,38 +279,57 @@ int main()
       fps_value = static_cast<double>(fps_frame_count) / fps_elapsed;
       fps_frame_count = 0;
       fps_last = fps_now;
-      std::printf("[fps] %.1f%s\n", fps_value, headless_mode ? " (headless)" : "");
+      std::printf("[fps] %.1f\n", fps_value);
     }
     //显示帧率
 
-    if (headless_mode) continue;  // 只测采集帧率，不做检测/显示
-
     io::VisionToGimbal send_data;  // 默认 control_state=0, energy_j=0
 
-    // 电控模式门控：仅 RUNNING（0x01，舱门开启）时自瞄；IDLE/ERROR 保持停机
-    // 临时：无电控连接，强制进入自瞄（原：gimbal.mode() == io::GimbalMode::RUNNING）
-    const bool auto_aim_enabled = true;
+    // 电控模式门控：仅 RUNNING（0x01，舱门开启）时运行全部视觉算法；
+    // IDLE（0x00，舱门关闭）/ERROR 不做检测，仅回发默认帧（control_state=0, energy=0）。
+    const bool auto_aim_enabled = (gimbal.mode() == io::GimbalMode::RUNNING);
 
-    // 目标选择（电控下发，0=前哨站 / 1=基地）：前哨站约 17.25m、位于视野偏左，
-    // 基地约 26.45m、位于视野偏右。目标决定：同屏双灯锁大/锁小、锁定错误目标时
+    // 电控下发目标（target）：0=前哨站（≈17.25m）、1=基地固定目标（≈26.45m）、
+    // 2=基地随机目标（随机运动/末端运动，双目不可用）。
+    // 前哨站位于视野偏左、基地偏右；目标决定：同屏双灯锁大/锁小、锁定错误目标时
     // 的搜索方向、丢目标时的扫描方向；距离/高度/能量拟合均为距离的函数，两目标
     // 通用无需区分。
-    // 临时：无电控连接，目标占位为基地（恢复通信后改为 gimbal.target() == 0）
-    const bool aim_at_outpost = false;
-    // 搜错目标/丢目标时的转向：前哨站在左（1）、基地在右（2）
-    const uint8_t search_state = aim_at_outpost ? 1 : 2;
+    const uint8_t target = gimbal.target();
+    const bool aim_at_outpost = (target == 0);
+    const bool random_base_target = (target == 2);
+    // 搜错目标/丢目标时的转向：前哨站在左（2）、基地在右（1）
+    const uint8_t search_state = aim_at_outpost ? 2 : 1;
     const char * search_dir = aim_at_outpost ? "LEFT" : "RIGHT";
     const char * target_name = aim_at_outpost ? "outpost" : "base";
 
-    auto left_observation = detect_target(
-      left_detector, frame_pair.left.image, hsv_lower, hsv_upper,
-      dual_target_area_threshold, aim_at_outpost);
-    auto right_observation = detect_target(
-      right_detector, frame_pair.right.image, hsv_lower, hsv_upper,
-      dual_target_area_threshold, aim_at_outpost);
+    // IDLE（舱门关闭）不跑任何检测；基地随机目标也跳过检测（固定几何直接解算）
+    TargetObservation left_observation;
+    TargetObservation right_observation;
+    if (auto_aim_enabled && !random_base_target) {
+      left_observation = detect_target(
+        left_detector, frame_pair.left.image, hsv_lower, hsv_upper,
+        dual_target_area_threshold, min_circularity, aim_at_outpost);
+      right_observation = detect_target(
+        right_detector, frame_pair.right.image, hsv_lower, hsv_upper,
+        dual_target_area_threshold, min_circularity, aim_at_outpost);
+    }
 
     if (!auto_aim_enabled) {
       aim_consecutive_count = 0;
+    }
+    else if (random_base_target) {
+      // 制导镖出膛后自带调节，只需能量大致合适、方向不偏太离谱：
+      // 固定距离/高度，忽略空气阻力、roll 影响与 roll→yaw 补偿（电控自行回默认 yaw），
+      // 仅按当前镖体质量算大致所需动能，并立即判定瞄准完成。
+      const auto comp = dart_calculator.compute_static(
+        base_range_m, kRandomBaseHeightM, 0.0f, gimbal.dart_index());
+      send_data.energy_j = comp.energy_j;
+      send_data.control_state = 0;
+      aim_consecutive_count = aim_consecutive_frames;
+      std::printf(
+        "target=2 (random base) | fixed D %.2f H %.3f | E %.2f J | dart %u -> state 0\n",
+        base_range_m, kRandomBaseHeightM, static_cast<double>(comp.energy_j),
+        static_cast<unsigned>(gimbal.dart_index()));
     }
     else if (left_observation.valid && right_observation.valid) {
       const double left_yaw_offset =
@@ -358,9 +368,10 @@ int main()
       }
       else {
         // DartCalculator：距离修正、高度解算、roll→yaw 瞄准点、能量计算
-        // 临时：无电控数据，roll/dart_index 用占位值（原：gimbal.roll_rad(), gimbal.dart_index()）
+        const float roll_rad = gimbal.roll_rad();
+        const uint8_t dart_index = gimbal.dart_index();
         const auto comp = dart_calculator.compute(
-          range, left_observation.center, right_observation.center, 0.0f, 0);
+          range, left_observation.center, right_observation.center, roll_rad, dart_index);
 
         send_data.energy_j = comp.energy_j;
 
@@ -375,19 +386,19 @@ int main()
           }
           else {
             // 死区内但未收敛：给方向，电控可减速精调
-            send_data.control_state = (aim_error > 0) ? 2 : 1;
+            send_data.control_state = (aim_error > 0) ? 1 : 2;
           }
         }
         else {
           aim_consecutive_count = 0;
-          send_data.control_state = (aim_error > 0) ? 2 : 1;
+          send_data.control_state = (aim_error > 0) ? 1 : 2;
         }
 
         std::printf(
           "L %.2f R %.2f | avg %.2f err %.2f | roll %.3f dart %u | "
           "D %.3f H %.3f E %.2f J | aim %d/%d -> state %u%s\n",
           left_yaw_offset, right_yaw_offset, yaw_offset, aim_error,
-          0.0, 0,  // 临时：原 gimbal.roll_rad() / gimbal.dart_index()
+          static_cast<double>(roll_rad), static_cast<unsigned>(dart_index),
           static_cast<double>(comp.distance_m), static_cast<double>(comp.height_m),
           static_cast<double>(comp.energy_j), aim_consecutive_count,
           aim_consecutive_frames, send_data.control_state,
@@ -397,7 +408,7 @@ int main()
     else if (left_observation.valid || right_observation.valid) {
       // 单路锁定：目标在该相机视场边缘，朝对应方向粗对准，不计能量
       aim_consecutive_count = 0;
-      send_data.control_state = left_observation.valid ? 1 : 2;
+      send_data.control_state = left_observation.valid ? 2 : 1;
       std::printf(
         "single-side target: %s camera only | area %.1f | steer %s\n",
         left_observation.valid ? "left" : "right",
@@ -410,9 +421,9 @@ int main()
       send_data.control_state = search_state;
     }
 
-    // 临时注释：串口通信未联调（原：gimbal.send(send_data);）
+    gimbal.send(send_data);
 
-    if (display_enabled && !headless_mode) {
+    if (display_enabled) {
       const double left_yaw_offset = left_observation.valid
         ? left_observation.center.x - range_estimator.left_principal_x()
         : 0.0;
@@ -444,6 +455,6 @@ int main()
   if (left_capture_thread.joinable()) left_capture_thread.join();
   if (right_capture_thread.joinable()) right_capture_thread.join();
 
-  if (display_enabled && !headless_mode) cv::destroyAllWindows();
+  if (display_enabled) cv::destroyAllWindows();
   return 0;
 }
