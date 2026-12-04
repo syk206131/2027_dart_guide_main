@@ -157,50 +157,41 @@ int main()
     optional_config<std::vector<int>>(yaml, "green_lower", {35, 100, 100});
   const auto green_upper_values =
     optional_config<std::vector<int>>(yaml, "green_upper", {85, 255, 255});
-  if (green_lower_values.size() != 3 || green_upper_values.size() != 3) {
-    tools::logger()->error("green_lower and green_upper must contain [H, S, V].");
-    return 1;
-  }
+
   const cv::Scalar hsv_lower(
     green_lower_values[0], green_lower_values[1], green_lower_values[2]);
   const cv::Scalar hsv_upper(
     green_upper_values[0], green_upper_values[1], green_upper_values[2]);
 
   const auto sync_queue_size = optional_config<int>(yaml, "sync_queue_size", 8);
+
   const auto sync_max_delta_ms = optional_config<double>(yaml, "sync_max_delta_ms", 8.0);
-  if (sync_queue_size <= 0 || sync_max_delta_ms <= 0.0) {
-    tools::logger()->error("sync_queue_size and sync_max_delta_ms must be positive.");
-    return 1;
-  }
+
   const auto sync_max_delta = std::chrono::duration_cast<tools::StereoFrameQueue::Duration>(
     std::chrono::duration<double, std::milli>(sync_max_delta_ms));
-  if (sync_max_delta <= tools::StereoFrameQueue::Duration::zero()) {
-    tools::logger()->error("sync_max_delta_ms is too small for the steady clock resolution.");
-    return 1;
-  }
+
   tools::StereoFrameQueue stereo_queue(static_cast<std::size_t>(sync_queue_size), sync_max_delta);
 
   const auto display_enabled = optional_config<bool>(yaml, "display_enabled", true);
-  const auto display_size_values =
-    optional_config<std::vector<int>>(yaml, "display_size", {640, 480});
-  const cv::Size display_size(
-    display_size_values.size() == 2 ? display_size_values[0] : 640,
-    display_size_values.size() == 2 ? display_size_values[1] : 480);
-  if (display_size.width <= 0 || display_size.height <= 0) {
-    tools::logger()->error("display_size must contain positive [width, height].");
-    return 1;
-  }
 
-  // Dual-target decision thresholds (outpost ~17.25m on the left, base
-  // ~26.45m on the right; the dart aims at the target selected by the gimbal).
+  const auto display_size_values = yaml["display_size"].as<std::vector<int>>();
+
+  const cv::Size display_size(display_size_values[0], display_size_values[1]);
+
   const auto dual_target_area_threshold =
     optional_config<double>(yaml, "dual_target_area_threshold", 30.0);
-  // 候选灯圆度门限（与 LightDetect 内一致），面积与圆度同时达标才算候选
+
   const auto min_circularity = optional_config<double>(yaml, "min_circularity", 0.6);
+  
   const auto stereo_area_diff_threshold =
     optional_config<double>(yaml, "stereo_area_diff_threshold", 100.0);
+
   const auto outpost_range_m = optional_config<double>(yaml, "outpost_range_m", 17.25);
+
   const auto base_range_m = optional_config<double>(yaml, "base_range_m", 26.45);
+
+  const auto range_deviation_threshold_m =
+    optional_config<double>(yaml, "stereo_range_deviation_threshold_m", 2.0);
 
   // 基地随机目标（target=2）：固定几何，双目不可用。
   // 靶心相对高度 = 1150mm(靶面高) − 205mm − 670mm = 275mm。
@@ -209,12 +200,9 @@ int main()
   // 瞄准判定（视觉侧）：|yaw偏移+roll补偿| 连续 aim_consecutive_frames 帧小于
   // aim_deadband_px 时判定瞄准完成（control_state=0）
   const auto aim_deadband_px = optional_config<double>(yaml, "aim_deadband_px", 3.0);
+
   const auto aim_consecutive_frames =
     optional_config<int>(yaml, "aim_consecutive_frames", 25);
-  if (aim_deadband_px <= 0.0 || aim_consecutive_frames <= 0) {
-    tools::logger()->error("aim_deadband_px and aim_consecutive_frames must be positive.");
-    return 1;
-  }
 
   io::Camera left_camera(config_path, "left_camera");
   io::Camera right_camera(config_path, "right_camera");
@@ -227,8 +215,6 @@ int main()
   std::atomic<bool> capture_quit{false};
   std::atomic<bool> exit_monitor_quit{false};
 
-  // Ctrl+C 只会置退出标志；主动停掉相机和队列才能唤醒 read()/pop() 的阻塞等待，
-  // 即使相机断流或左右帧凑不成对，也能立即退出。
   std::thread exit_monitor{[&] {
     while (!exit_monitor_quit.load() && !exiter.exit())
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -240,9 +226,6 @@ int main()
     }
   }};
 
-  // These are the two application-level acquisition threads. Each camera
-  // driver also owns its SDK capture thread; these threads perform the
-  // common-clock timestamping and feed the stereo synchronizer.
   auto capture_loop = [&](io::Camera & camera, tools::StereoCameraSide side, const char * name) {
     tools::logger()->info("[{}] acquisition thread started.", name);
     while (!capture_quit.load() && !exiter.exit()) {
@@ -254,9 +237,6 @@ int main()
       }
       if (image.empty()) continue;
 
-      // Both HikRobot instances use steady_clock, so this timestamp is in one
-      // common time domain and represents the frame acquisition time rather
-      // than the later time at which the processing thread happens to read it.
       stereo_queue.push(side, {std::move(image), captured_timestamp});
     }
     capture_quit.store(true);
@@ -272,35 +252,15 @@ int main()
   if (display_enabled)
     cv::namedWindow("Stereo Dart Guide", cv::WINDOW_AUTOSIZE);
 
-  // Processed-pair frame rate, updated once per second.
-  //显示帧率
-  std::size_t fps_frame_count = 0;
-  double fps_value = 0.0;
-  auto fps_last = std::chrono::steady_clock::now();
-
-  // 瞄准状态机：连续 aim_consecutive_frames 帧 |补偿后 yaw 偏移| < aim_deadband_px
-  // 时判定瞄准完成。任何搜索/丢目标/空闲帧都会清零计数。
+  //连续 aim_consecutive_frames 帧 |补偿后 yaw 偏移| < aim_deadband_px 时判定瞄准完成。
   int aim_consecutive_count = 0;
   while (!exiter.exit()) {
     tools::StereoFramePair frame_pair;
     if (!stereo_queue.pop(frame_pair)) break;
 
-    //显示帧率
-    ++fps_frame_count;
-    const auto fps_now = std::chrono::steady_clock::now();
-    const double fps_elapsed =
-      std::chrono::duration<double>(fps_now - fps_last).count();
-    if (fps_elapsed >= 1.0) {
-      fps_value = static_cast<double>(fps_frame_count) / fps_elapsed;
-      fps_frame_count = 0;
-      fps_last = fps_now;
-      std::printf("[fps] %.1f\n", fps_value);
-    }
-    //显示帧率
-
     io::VisionToGimbal send_data;  // 默认 control_state=0, energy_j=0
 
-    // 电控模式门控：仅 RUNNING（0x01，舱门开启）时运行全部视觉算法；
+    // 仅 RUNNING（0x01，舱门开启）时运行全部视觉算法；
     // IDLE（0x00，舱门关闭）/ERROR 不做检测，仅回发默认帧（control_state=0, energy=0）。
     const bool auto_aim_enabled = (gimbal.mode() == io::GimbalMode::RUNNING);
 
@@ -382,11 +342,23 @@ int main()
           range.range_m, range.raw_range_m, search_dir, target_name);
       }
       else {
-        // DartCalculator：距离修正、高度解算、roll→yaw 瞄准点、能量计算
+        // 双目测距偏差过大时直接用官方距离（前面的锁错目标判定仍用原始测距）
+        auto dart_range = range;
+        if (dart_range.valid) {
+          const double deviation = std::fabs(dart_range.range_m - target_range_m);
+          if (deviation > range_deviation_threshold_m) {
+            std::printf(
+              "[range] measured %.3f m deviates %.3f m from official %.2f m (> %.2f m); use official\n",
+              dart_range.range_m, deviation, target_range_m, range_deviation_threshold_m);
+            dart_range.range_m = target_range_m;
+          }
+        }
+
+        // DartCalculator：高度解算、roll→yaw 瞄准点、能量计算
         const float roll_rad = gimbal.roll_rad();
         const uint8_t dart_index = gimbal.dart_index();
         const auto comp = dart_calculator.compute(
-          range, left_observation.center, right_observation.center, roll_rad, dart_index);
+          dart_range, left_observation.center, right_observation.center, roll_rad, dart_index);
 
         send_data.energy_j = comp.energy_j;
 
@@ -451,13 +423,6 @@ int main()
         frame_pair.right.image, right_observation, right_yaw_offset, "RIGHT", display_size);
       cv::Mat stereo_display;
       cv::hconcat(left_display, right_display, stereo_display);
-      //显示帧率
-      std::ostringstream fps_text;
-      fps_text << "FPS: " << std::fixed << std::setprecision(1) << fps_value;
-      cv::putText(
-        stereo_display, fps_text.str(), cv::Point(10, stereo_display.rows - 10),
-        cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(0, 255, 255), 2);
-      //显示帧率
       cv::imshow("Stereo Dart Guide", stereo_display);
       if (cv::waitKey(1) == 'q') break;
     }

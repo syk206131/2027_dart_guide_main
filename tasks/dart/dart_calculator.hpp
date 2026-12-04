@@ -25,7 +25,7 @@ public:
   explicit DartCalculator(const std::string & config_path);
 
   /// 一站式计算
-  /// @param range          双目测距结果（raw + 修正）
+  /// @param range          双目测距结果（range_m 为已修正距离）
   /// @param left_center    左相机目标质心（像素）
   /// @param right_center   右相机目标质心（像素）
   /// @param roll_rad       电控发送的 roll 偏角（顺时针为正，rad）
@@ -46,10 +46,6 @@ public:
 private:
   /// 能量公式求值（compute / compute_static 共用）
   double energy_for(double distance_m, double height_m, float roll_rad, uint8_t dart_index) const;
-
-  // ── 距离修正 ──
-  // [a0, a1, a2]: range = a0 + a1*raw + a2*raw^2
-  std::vector<double> range_coeffs_;
 
   // ── 高度解算 ──
   // [b0, b1, b2]: H = b0 + b1*D + b2*D*v_bar（v_bar 本身即夹角正切，精确线性）

@@ -35,12 +35,6 @@ DartCalculator::DartCalculator(const std::string & config_path)
 {
   const YAML::Node yaml = YAML::LoadFile(config_path);
 
-  // 距离修正系数（占位）
-  range_coeffs_ =
-    optional<std::vector<double>>(yaml, "range_correction_coeffs", {0.0, 1.0, 0.0});
-  if (range_coeffs_.size() != 3)
-    throw std::runtime_error("range_correction_coeffs must contain [a0, a1, a2]");
-
   // 高度解算系数（占位）
   height_coeffs_ =
     optional<std::vector<double>>(yaml, "height_coeffs", {0.0, 0.0, 0.0});
@@ -87,11 +81,9 @@ DartCalculator::Output DartCalculator::compute(
 {
   Output out;
 
-  // 1. 距离修正
+  // 1. 距离（StereoRangeEstimator 已完成修正与校验）
   if (!range.valid) return out;
-  const double raw = range.raw_range_m;
-  const auto & rc = range_coeffs_;
-  const double D = rc[0] + rc[1] * raw + rc[2] * raw * raw;
+  const double D = range.range_m;
   out.distance_m = static_cast<float>(D);
 
   // 2. 高度解算：归一化 y 偏移平均 → H = b0 + b1*D + b2*D*v_bar
